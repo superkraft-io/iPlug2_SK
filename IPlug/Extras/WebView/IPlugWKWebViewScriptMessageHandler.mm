@@ -58,8 +58,9 @@ using namespace SK;
 
 - (void) userContentController:(WKUserContentController*) userContentController didReceiveScriptMessage:(WKScriptMessage*) message
 {
-    SK_String _name = message.name;
-    //SK_String _body = message.body;
+  SK_String _name = message.name;
+  //SK_String _body = message.body;
+    
   if ([[message name] isEqualToString:@"SK_IPC_Handler"])
   {
     NSDictionary* dict = (NSDictionary*) message.body;
@@ -77,9 +78,11 @@ using namespace SK;
       SK_Communication_Config config{"sk:sb", SK_Communication_Packet_Type::sk_comm_pt_ipc, &json};
 
       SK_Communication_onRequest ocr = self->mIWebView->getSK()->skg->onCommunicationRequest;
-      ocr(config, [&](const SK_String& ipcResponseData) {
+      iplug::IWebView* _webview = self->mIWebView;
+        
+      ocr(config, [&, _webview](const SK_String& ipcResponseData) {
         SK_String data = "sk_api.ipc.handleIncoming(" + ipcResponseData + ")";
-        mIWebView->EvaluateJavaScript(data.c_str());
+        if (_webview) _webview->EvaluateJavaScript(data.c_str());
       }, NULL);
  
     return;

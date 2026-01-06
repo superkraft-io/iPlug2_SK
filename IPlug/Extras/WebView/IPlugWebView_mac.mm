@@ -364,18 +364,20 @@ void IWebViewImpl::EvaluateJavaScript(const char* scriptStr, IWebView::completio
 
   if (!sk) return;
   if (!sk->skg) return;
+
+  std::string scriptCopy = scriptStr ? scriptStr : "";
     
   if (sk->skg && sk->skg->threadPool->thisFunctionRunningInMainThread())
   {
-    evaluateScript_mainThread(mWKWebView, scriptStr, func);
+    evaluateScript_mainThread(mWKWebView, scriptCopy.c_str(), func);
     return;
   }
 
   IPLUG_WKWEBVIEW* _Nullable _webview = mWKWebView;
 
     
-  sk->skg->threadPool->queueOnMainThread([this, scriptStr, func, _webview]() mutable {
-    evaluateScript_mainThread(_webview, scriptStr, func);
+  sk->skg->threadPool->queueOnMainThread([this, script = std::move(scriptCopy), func, _webview]() mutable {
+    evaluateScript_mainThread(_webview, script.c_str(), func);
   });
 }
 
