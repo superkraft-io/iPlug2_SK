@@ -95,16 +95,11 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpszCmdPa
     pAppHost->Init();
     pAppHost->TryToChangeAudio();
 
-    Superkraft* sk = pAppHost->sInstance->GetPlug()->getSK();
+    IPlugAPP* plugBase = pAppHost->sInstance->GetPlug();
+    Superkraft* sk = plugBase->getSK();
 
-    sk->skg->appInitializer = new SK_App_Initializer(nlohmann::json{{"applicationWillFinishLaunching", true}}, [sk]() {
-      void* ptr = sk->skg->sb_ipc;
-      return static_cast<SK_IPC*>(ptr);
-    });
 
-    sk->skg->framework_base = new SK_Framework_iPlug2_Base(sk->skg);
-    (static_cast<SK_Framework_iPlug2_Base*>(sk->skg->framework_base))->init(pAppHost->sInstance->GetPlug());
-    
+
     HACCEL hAccel = LoadAccelerators(gHINSTANCE, MAKEINTRESOURCE(IDR_ACCELERATOR1));
 
     static UINT(WINAPI *__SetProcessDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
@@ -122,8 +117,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpszCmdPa
     }
 
     CreateDialog(gHINSTANCE, MAKEINTRESOURCE(IDD_DIALOG_MAIN), GetDesktopWindow(), IPlugAPPHost::MainDlgProc);
-
-    sk->skg->onMainWindowHWNDAcquired(gHWND, false);
 
   #if !defined _DEBUG || defined NO_IGRAPHICS
     HMENU menu = GetMenu(gHWND);

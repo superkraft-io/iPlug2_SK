@@ -603,7 +603,7 @@ bool IWebViewImpl::getAcceptsTick() { return acceptsTick; }
 
 void IWebViewImpl::createSK()
 {
-  sk = new Superkraft();
+  if (!sk) sk = new Superkraft();
   acceptsTick = true;
 }
 
