@@ -65,6 +65,7 @@ public:
     
   void* OpenWebView(void* pParent, float x, float y, float w, float h, float scale);
   void CloseWebView();
+  void DestroyWebView();
   void HideWebView(bool hide);
   
   void LoadHTML(const char* html);
@@ -100,6 +101,25 @@ END_IPLUG_NAMESPACE
 
 using namespace iplug;
 
+// Keep retired WKWebViews alive permanently.  See detailed comment in
+// sk_webview_macos.mm — WebKit's NavigationState holds a __weak ref to
+// the WKWebView and fires a CFRunLoop progress timer.  Any deallocation
+// while that timer is live causes objc_loadWeakRetained to crash.
+// Permanent retention is the only reliable fix.
+static void SK_QuarantineWKWebView(id webViewToRelease)
+{
+  if (!webViewToRelease) return;
+
+  static NSMutableArray* sReleaseBin = nil;
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    sReleaseBin = [[NSMutableArray alloc] init];
+  });
+
+  [sReleaseBin addObject:webViewToRelease];
+  // Intentionally never removed.
+}
+
 #pragma mark - Impl
 
 
@@ -115,115 +135,155 @@ IWebViewImpl::IWebViewImpl(IWebView* owner)
 
 IWebViewImpl::~IWebViewImpl()
 {
-  CloseWebView();
+  DestroyWebView();
 }
 
 
 void* IWebViewImpl::OpenWebView(void* pParent, float x, float y, float w, float h, float scale)
 {
-  WKWebViewConfiguration* webConfig = [[WKWebViewConfiguration alloc] init];
-  WKPreferences* preferences = [[WKPreferences alloc] init];
-  
-  WKUserContentController* controller = [[WKUserContentController alloc] init];
-  webConfig.userContentController = controller;
-
-  [webConfig setValue:@YES forKey:@"allowUniversalAccessFromFileURLs"];
-  auto* scriptMessageHandler = [[IPLUG_WKSCRIPTMESSAGEHANDLER alloc] initWithIWebView: mIWebView];
-  [controller addScriptMessageHandler: scriptMessageHandler name:@"callback"];
-  [controller addScriptMessageHandler: scriptMessageHandler name:@"SK_IPC_Handler"];
-
-  if (mIWebView->GetEnableDevTools())
-  {
-    [preferences setValue:@YES forKey:@"developerExtrasEnabled"];
+  // WKWebView must be created on the main thread. When Studio One (and some
+  // other DAWs) restore a saved project they call IPlugVST3View::attached()
+  // from a background thread, which would put WebKit's PageClientImpl into an
+  // inconsistent threading state and crash on the first commitLayerTree IPC.
+  if (!NSThread.isMainThread) {
+    __block void* result = nullptr;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+      result = OpenWebView(pParent, x, y, w, h, scale);
+    });
+    return result;
   }
-  
-  [preferences setValue:@YES forKey:@"DOMPasteAllowed"];
-  [preferences setValue:@YES forKey:@"javaScriptCanAccessClipboard"];
-  
-  webConfig.preferences = preferences;
-  if (@available(macOS 10.13, *))
-  {
-    NSString* customUrlScheme = [NSString stringWithUTF8String:mIWebView->GetCustomUrlScheme()];
-    const BOOL useCustomUrlScheme = [customUrlScheme length];
 
-    if (useCustomUrlScheme)
+  // Reuse existing WKWebView across editor close/open cycles. Destroying and
+  // recreating WKWebView on every close/open can race WebKit timers and IPC
+  // teardown (NavigationState/RemoteLayerTree), causing objc_loadWeakRetained.
+  if (mWKWebView)
+  {
+    mWKWebView.hidden = NO;
+    [mWKWebView setFrame:CGRectMake(x, y, w, h)];
+
+    NSView* parentView = (__bridge NSView*) pParent;
+    if (parentView && mWKWebView.superview != parentView)
+      [parentView addSubview:mWKWebView];
+
+    // WebKit may purge page content when the WKWebView is removed from the
+    // view hierarchy (CloseWebView / removeFromSuperview).  Reload so the
+    // UI is visible again.
+    [mWKWebView reload];
+
+    //return (__bridge void*) mWKWebView;
+  } else {
+    WKWebViewConfiguration* webConfig = [[WKWebViewConfiguration alloc] init];
+    WKPreferences* preferences = [[WKPreferences alloc] init];
+    
+    WKUserContentController* controller = [[WKUserContentController alloc] init];
+    webConfig.userContentController = controller;
+
+    if ([webConfig respondsToSelector:NSSelectorFromString(@"setAllowUniversalAccessFromFileURLs:")])
+      [webConfig setValue:@YES forKey:@"allowUniversalAccessFromFileURLs"];
+    auto* scriptMessageHandler = [[IPLUG_WKSCRIPTMESSAGEHANDLER alloc] initWithIWebView: mIWebView];
+    [controller addScriptMessageHandler: scriptMessageHandler name:@"callback"];
+    [controller addScriptMessageHandler: scriptMessageHandler name:@"SK_IPC_Handler"];
+
+    // "developerExtrasEnabled" is a private KVC key removed in newer WebKit;
+    // use WKWebView.inspectable instead (applied to the view after creation below).
+
+    if ([preferences respondsToSelector:NSSelectorFromString(@"setDOMPasteAllowed:")])
+      [preferences setValue:@YES forKey:@"DOMPasteAllowed"];
+    if ([preferences respondsToSelector:NSSelectorFromString(@"setJavaScriptCanAccessClipboard:")])
+      [preferences setValue:@YES forKey:@"javaScriptCanAccessClipboard"];
+    
+    webConfig.preferences = preferences;
+    if (@available(macOS 10.13, *))
     {
-      [webConfig setURLSchemeHandler:scriptMessageHandler forURLScheme:[NSString stringWithUTF8String:mIWebView->GetCustomUrlScheme()]];
+      NSString* customUrlScheme = [NSString stringWithUTF8String:mIWebView->GetCustomUrlScheme()];
+      const BOOL useCustomUrlScheme = [customUrlScheme length];
+
+      if (useCustomUrlScheme)
+      {
+        [webConfig setURLSchemeHandler:scriptMessageHandler forURLScheme:[NSString stringWithUTF8String:mIWebView->GetCustomUrlScheme()]];
+      }
     }
-  }
+      
+    //[webConfig setURLSchemeHandler:scriptMessageHandler forURLScheme: @"http"];
+    [webConfig setURLSchemeHandler:scriptMessageHandler forURLScheme: @"sk"];
+
     
-  //[webConfig setURLSchemeHandler:scriptMessageHandler forURLScheme: @"http"];
-  [webConfig setURLSchemeHandler:scriptMessageHandler forURLScheme: @"sk"];
+    // this script adds a function IPlugSendMsg that is used to call the platform webview messaging function in JS
+    [controller addUserScript:[[WKUserScript alloc] initWithSource:
+                              @"function IPlugSendMsg(m) { webkit.messageHandlers.callback.postMessage(m); }"
+                              injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                              forMainFrameOnly:YES]];
+      
+    [controller addUserScript:[[WKUserScript alloc] initWithSource:
+                                @"function __SK_IPC_Send(opt) { webkit.messageHandlers.SK_IPC_Handler.postMessage(opt); }"
+                                injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                forMainFrameOnly:YES]];
 
-  
-  // this script adds a function IPlugSendMsg that is used to call the platform webview messaging function in JS
-  [controller addUserScript:[[WKUserScript alloc] initWithSource:
-                             @"function IPlugSendMsg(m) { webkit.messageHandlers.callback.postMessage(m); }"
-                             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                             forMainFrameOnly:YES]];
+    // this script prevents view scaling on iOS
+    /*[controller addUserScript:[[WKUserScript alloc] initWithSource:
+                              @"var meta = document.createElement('meta'); meta.name = 'viewport'; \
+                                meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, shrink-to-fit=YES'; \
+                                var head = document.getElementsByTagName('head')[0]; \
+                                head.appendChild(meta);"
+                              injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
+                              forMainFrameOnly:YES]];
     
-  [controller addUserScript:[[WKUserScript alloc] initWithSource:
-                               @"function __SK_IPC_Send(opt) { webkit.messageHandlers.SK_IPC_Handler.postMessage(opt); }"
-                               injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                               forMainFrameOnly:YES]];
+    // this script receives global key down events and forwards them to the C++ side
+    [controller addUserScript:[[WKUserScript alloc] initWithSource:
+                              @"document.addEventListener('keydown', function(e) { if(document.activeElement.type != \"text\") { IPlugSendMsg({'msg': 'SKPFUI', 'keyCode': e.keyCode, 'utf8': e.key, 'S': e.shiftKey, 'C': e.ctrlKey, 'A': e.altKey, 'isUp': false}); e.preventDefault(); }});"
+                              injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                              forMainFrameOnly:YES]];
+    
+    // this script receives global key up events and forwards them to the C++ side
+    [controller addUserScript:[[WKUserScript alloc] initWithSource:
+                              @"document.addEventListener('keyup', function(e) { if(document.activeElement.type != \"text\") { IPlugSendMsg({'msg': 'SKPFUI', 'keyCode': e.keyCode, 'utf8': e.key, 'S': e.shiftKey, 'C': e.ctrlKey, 'A': e.altKey, 'isUp': true}); e.preventDefault(); }});"
+                              injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                              forMainFrameOnly:YES]];
+    */
+    
+    IPLUG_WKWEBVIEW* wkWebView = [[IPLUG_WKWEBVIEW alloc] initWithFrame: CGRectMake(x, y, w, h) configuration:webConfig];
+    
+    const auto isTransparent = !mIWebView->IsOpaque();
 
-  // this script prevents view scaling on iOS
-  /*[controller addUserScript:[[WKUserScript alloc] initWithSource:
-                             @"var meta = document.createElement('meta'); meta.name = 'viewport'; \
-                               meta.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, shrink-to-fit=YES'; \
-                               var head = document.getElementsByTagName('head')[0]; \
-                               head.appendChild(meta);"
-                             injectionTime:WKUserScriptInjectionTimeAtDocumentEnd
-                             forMainFrameOnly:YES]];
-  
-  // this script receives global key down events and forwards them to the C++ side
-  [controller addUserScript:[[WKUserScript alloc] initWithSource:
-                             @"document.addEventListener('keydown', function(e) { if(document.activeElement.type != \"text\") { IPlugSendMsg({'msg': 'SKPFUI', 'keyCode': e.keyCode, 'utf8': e.key, 'S': e.shiftKey, 'C': e.ctrlKey, 'A': e.altKey, 'isUp': false}); e.preventDefault(); }});"
-                             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                             forMainFrameOnly:YES]];
-  
-  // this script receives global key up events and forwards them to the C++ side
-  [controller addUserScript:[[WKUserScript alloc] initWithSource:
-                             @"document.addEventListener('keyup', function(e) { if(document.activeElement.type != \"text\") { IPlugSendMsg({'msg': 'SKPFUI', 'keyCode': e.keyCode, 'utf8': e.key, 'S': e.shiftKey, 'C': e.ctrlKey, 'A': e.altKey, 'isUp': true}); e.preventDefault(); }});"
-                             injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                             forMainFrameOnly:YES]];
-   */
-  
-  IPLUG_WKWEBVIEW* wkWebView = [[IPLUG_WKWEBVIEW alloc] initWithFrame: CGRectMake(x, y, w, h) configuration:webConfig];
-  
-  const auto isTransparent = !mIWebView->IsOpaque();
+  #if defined OS_IOS
+    if (isTransparent)
+    {
+      wkWebView.backgroundColor = [UIColor clearColor];
+      wkWebView.scrollView.backgroundColor = [UIColor clearColor];
+      wkWebView.opaque = NO;
+    }
+  #endif
 
-#if defined OS_IOS
-  if (isTransparent)
-  {
-    wkWebView.backgroundColor = [UIColor clearColor];
-    wkWebView.scrollView.backgroundColor = [UIColor clearColor];
-    wkWebView.opaque = NO;
+  #if defined OS_MAC
+    if (isTransparent)
+    {
+      [wkWebView setValue:@(NO) forKey:@"drawsBackground"];
+    }
+    
+    [wkWebView setAllowsMagnification:NO];
+  #endif
+    
+    // Enable developer tools using the public API (macOS 13.3+).
+    if (mIWebView->GetEnableDevTools())
+    {
+      if (@available(macOS 13.3, *))
+        wkWebView.inspectable = YES;
+    }
+
+    auto* navigationDelegate = [[IPLUG_WKWEBVIEW_DELEGATE alloc] initWithIWebView: mIWebView];
+    [wkWebView setNavigationDelegate:navigationDelegate];
+
+    auto* uiDelegate = [[IPLUG_WKWEBVIEW_UI_DELEGATE alloc] initWithIWebView: mIWebView];
+    [wkWebView setUIDelegate:uiDelegate];
+
+    mWebConfig = webConfig;
+    mWKWebView = wkWebView;
+    mScriptMessageHandler = scriptMessageHandler;
+    mNavigationDelegate = navigationDelegate;
+    mUIDelegate = uiDelegate;
+    
+    mIWebView->OnWebViewReady();
   }
-#endif
-
-#if defined OS_MAC
-  if (isTransparent)
-  {
-    [wkWebView setValue:@(NO) forKey:@"drawsBackground"];
-  }
-  
-  [wkWebView setAllowsMagnification:NO];
-#endif
-  
-  auto* navigationDelegate = [[IPLUG_WKWEBVIEW_DELEGATE alloc] initWithIWebView: mIWebView];
-  [wkWebView setNavigationDelegate:navigationDelegate];
-
-  auto* uiDelegate = [[IPLUG_WKWEBVIEW_UI_DELEGATE alloc] initWithIWebView: mIWebView];
-  [wkWebView setUIDelegate:uiDelegate];
-
-  mWebConfig = webConfig;
-  mWKWebView = wkWebView;
-  mScriptMessageHandler = scriptMessageHandler;
-  mNavigationDelegate = navigationDelegate;
-  mUIDelegate = uiDelegate;
-  
-  mIWebView->OnWebViewReady();
 
   createSK();
 
@@ -235,20 +295,97 @@ void* IWebViewImpl::OpenWebView(void* pParent, float x, float y, float w, float 
         }
     };
         	
-    sk->wvinit->init((__bridge void*)mWKWebView, (SK_Window*)pParent);
+    sk->wvinit->init((__bridge void*)mWKWebView, nullptr);
   }
-  return (__bridge void*) wkWebView;
+  return (__bridge void*) mWKWebView;
 }
 
 void IWebViewImpl::CloseWebView()
 {
+  // Soft-close for editor window hide: keep WKWebView alive and just detach it
+  // from the NSView hierarchy. This avoids repeated dealloc/realloc cycles that
+  // race WebKit timers/IPC during rapid DAW open/close/reopen flows.
+  // Do NOT call stopLoading here — we want the page content to survive so
+  // re-open can just reload or resume from cache.
+  if (!mWKWebView) return;
+
+  if (!NSThread.isMainThread) {
+    dispatch_sync(dispatch_get_main_queue(), ^{ CloseWebView(); });
+    return;
+  }
+
   [mWKWebView removeFromSuperview];
-  
-  mWebConfig = nil;
-  mWKWebView = nil;
-  mScriptMessageHandler = nil;
+  mWKWebView.hidden = YES;
+}
+
+void IWebViewImpl::DestroyWebView()
+{
+  if (!mWKWebView) return;
+
+  // Same threading requirement as OpenWebView — all WKWebView teardown must
+  // happen on the main thread. DAWs may call removed() from a background thread
+  // during project close.
+  if (!NSThread.isMainThread) {
+    dispatch_sync(dispatch_get_main_queue(), ^{ DestroyWebView(); });
+    return;
+  }
+
+  // Immediately nil the script-message handler's back-pointers so that any
+  // URL scheme task pending in the run loop cannot reach freed C++ objects.
+  // (mScriptMessageHandler is still registered with WebKit until we remove it
+  // below, so it may be called between now and final view release.)
+  // Nothing to nil here for mScriptMessageHandler itself — its back-pointer
+  // to IWebView (mIWebView) remains valid until after CloseWebView returns.
+
+  // stopLoading MUST come first, before niling the navigationDelegate.
+  // Calling it while the delegate is still set causes WebKit to internally
+  // complete/fail the pending navigation, which cancels NavigationState's
+  // m_navigationProgressTimer. If we nil the delegate first, that timer
+  // remains alive and later fires NavigationState::ref() against a
+  // deallocated WKWebView → objc_loadWeakRetained crash.
+  [mWKWebView stopLoading];
+
+  // Nil delegates so no callbacks fire during the rest of teardown.
+  [mWKWebView setNavigationDelegate:nil];
+  [mWKWebView setUIDelegate:nil];
+
+  // Remove script message handlers — they hold strong back-references into
+  // WebKit's UserContentController and must be explicitly cleared.
+  [mWKWebView.configuration.userContentController removeScriptMessageHandlerForName:@"callback"];
+  [mWKWebView.configuration.userContentController removeScriptMessageHandlerForName:@"SK_IPC_Handler"];
+  [mWKWebView.configuration.userContentController removeAllUserScripts];
+
+  [mWKWebView removeFromSuperview];
+
+  mUIDelegate = nil;
   mNavigationDelegate = nil;
-    
+  mScriptMessageHandler = nil;
+  mWebConfig = nil;
+
+  // Quarantine: keep the WKWebView alive permanently so WebKit's internal
+  // __weak refs (NavigationState, PageClientImpl) remain valid.
+  IPLUG_WKWEBVIEW* _toRelease = mWKWebView;
+  mWKWebView = nil;
+  SK_QuarantineWKWebView(_toRelease);
+
+  // Invalidate the web page proxy to disconnect the web content process.
+  // Deferred to the NEXT run loop iteration so that _close's internal
+  // WebKit cleanup cannot corrupt the heap while our C++ teardown is still
+  // running synchronously.  The WKWebView is permanently quarantined so
+  // it will still be alive when this fires.
+  if (_toRelease) {
+    __strong IPLUG_WKWEBVIEW* captured = _toRelease;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      SEL closeSelector = NSSelectorFromString(@"_close");
+      if ([captured respondsToSelector:closeSelector]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [captured performSelector:closeSelector];
+#pragma clang diagnostic pop
+      }
+    });
+  }
+
   destroySK();
 }
 
@@ -432,12 +569,17 @@ bool IWebViewImpl::getAcceptsTick(){
 }
 
 void IWebViewImpl::createSK(){
-    sk = new Superkraft();
+    int x = 0;
+    
+    if (sk == nullptr){
+      sk = new Superkraft();
+    }
+
     acceptsTick = true;
 }
 
 void IWebViewImpl::destroySK(){
-  if (!sk) return;
+  if (sk == nullptr) return;
    
   acceptsTick = false;
     
@@ -446,9 +588,11 @@ void IWebViewImpl::destroySK(){
   SK_Global* skg = sk->skg;
   
   SK_App_Initializer* appInitializer = static_cast<SK_App_Initializer*>(skg->appInitializer);
+  skg->appInitializer = nullptr;
   delete appInitializer;
   
   SK_Framework_iPlug2_Base* framework_base = static_cast<SK_Framework_iPlug2_Base* >(skg->framework_base);
+  skg->framework_base = nullptr;
   delete framework_base;
     
   SK_Window_Mngr* wndMngr = sk->wndMngr;

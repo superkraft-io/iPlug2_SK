@@ -77,6 +77,7 @@ using namespace SK;
     if (isSK_IPC_call) {
       SK_Communication_Config config{"sk:sb", SK_Communication_Packet_Type::sk_comm_pt_ipc, &json};
 
+      if (!self->mIWebView || !self->mIWebView->getSK() || !self->mIWebView->getSK()->skg) return;
       SK_Communication_onRequest ocr = self->mIWebView->getSK()->skg->onCommunicationRequest;
       iplug::IWebView* _webview = self->mIWebView;
         
@@ -110,11 +111,18 @@ using namespace SK;
 
 - (void) webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask  API_AVAILABLE(macos(10.13)){
 
+    if (!self->mIWebView || !self->mIWebView->getSK() || !self->mIWebView->getSK()->skg) {
+        NSError* error = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil];
+        [urlSchemeTask didFailWithError:error];
+        return;
+    }
+
     SK_Communication_Config config{"sk.sb", SK_Communication_Packet_Type::sk_comm_pt_web, (__bridge void *)urlSchemeTask.request};
     SK_Communication_onRequest ocr = self->mIWebView->getSK()->skg->onCommunicationRequest;
     ocr(config, NULL, [&](SK_Communication_Packet* packet) {
         if (packet == nullptr){
-            return self->mIWebView->getSK()->comm->packetFromWebRequest(urlSchemeTask.request, config.sender);
+            Superkraft* sk = self->mIWebView->getSK();
+            return sk->comm->packetFromWebRequest(urlSchemeTask.request, config.sender);
         }
         
         

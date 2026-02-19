@@ -340,6 +340,9 @@ public:
   {
     TRACE
     
+    if (!plugFrame)
+      return;
+
     Steinberg::ViewRect newSize = Steinberg::ViewRect(0, 0, w * mScaleFactor, h * mScaleFactor);
     plugFrame->resizeView(this, &newSize);
   }
