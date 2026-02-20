@@ -84,6 +84,14 @@ using namespace iplug;
     [super removeFromSuperview];
 }
 
+  - (void)dealloc
+  {
+  #if defined(SK_MODE_DEBUG)
+    NSLog(@"[IPlugWebView][DEALLOC] HelperView self=%p delegate=%p", self, mDelegate);
+  #endif
+    [super dealloc];
+  }
+
 @end
 
 WebViewEditorDelegate::WebViewEditorDelegate(int nParams)

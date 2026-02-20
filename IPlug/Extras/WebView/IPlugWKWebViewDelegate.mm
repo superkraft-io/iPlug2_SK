@@ -53,6 +53,17 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)dealloc
 {
+#if defined(SK_MODE_DEBUG)
+  NSLog(@"[IPlugWebView][DEALLOC] NavDelegate self=%p IWebView=%p", self, mIWebView);
+#endif
+  mIWebView = nullptr;
+}
+
+- (void)invalidateIWebView
+{
+#if defined(SK_MODE_DEBUG)
+  NSLog(@"[IPlugWebView][INVALIDATE] NavDelegate self=%p IWebView=%p", self, mIWebView);
+#endif
   mIWebView = nullptr;
 }
 
@@ -63,7 +74,12 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)webView:(WKWebView*)webView decidePolicyForNavigationAction:(WKNavigationAction*)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler
 {
-    
+  if (!mIWebView)
+  {
+    decisionHandler(WKNavigationActionPolicyCancel);
+    return;
+  }
+
    NSURLRequest *request = navigationAction.request;
    NSURL *url = request.URL;
 
@@ -90,11 +106,18 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)webView:(WKWebView*)webView decidePolicyForNavigationResponse:(WKNavigationResponse*)navigationResponse decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler
 {
+  if (!mIWebView)
+  {
+    decisionHandler(WKNavigationResponsePolicyCancel);
+    return;
+  }
+
   bool allow = mIWebView->OnCanNavigateToURL([[[[navigationResponse response] URL] absoluteString] UTF8String]);
   
   if (!allow)
   {
     decisionHandler(WKNavigationResponsePolicyCancel);
+    return;
   }
   
   if (@available(macOS 11.3, iOS 14.5, *))
@@ -118,11 +141,20 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void) webView:(IPLUG_WKWEBVIEW*) webView didFinishNavigation:(WKNavigation*) navigation
 {
+  if (!mIWebView)
+    return;
+
   mIWebView->OnWebContentLoaded();
 }
 
 - (void)download:(WKDownload*)download decideDestinationUsingResponse:(NSURLResponse*)response suggestedFilename:(NSString*)filename completionHandler:(void (^_Nonnull)(NSURL* _Nullable))completionHandler API_AVAILABLE(macos(11.3), ios(14.5))
 {
+  if (!mIWebView)
+  {
+    completionHandler(nil);
+    return;
+  }
+
   WDL_String localPath;
   mIWebView->OnGetLocalDownloadPathForFile([filename UTF8String], localPath);
   downloadDestinationURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:localPath.Get()]];
@@ -131,17 +163,32 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)download:(WKDownload*)download didReceiveData:(int64_t)length API_AVAILABLE(macos(11.3), ios(14.5))
 {
+  if (!mIWebView)
+    return;
+
   mIWebView->OnReceivedData(length, 0);
 }
 
 - (void)download:(WKDownload*)download didFailWithError:(NSError*)error API_AVAILABLE(macos(11.3), ios(14.5))
 {
+  if (!mIWebView)
+  {
+    downloadDestinationURL = nil;
+    return;
+  }
+
   mIWebView->OnFailedToDownloadFile([[downloadDestinationURL absoluteString] UTF8String]);
   downloadDestinationURL = nil;
 }
 
 - (void)downloadDidFinish:(WKDownload*)download API_AVAILABLE(macos(11.3), ios(14.5))
 {
+  if (!mIWebView)
+  {
+    downloadDestinationURL = nil;
+    return;
+  }
+
   mIWebView->OnDownloadedFile([[downloadDestinationURL path] UTF8String]);
   downloadDestinationURL = nil;
 }

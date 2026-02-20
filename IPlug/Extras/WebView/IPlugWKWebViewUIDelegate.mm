@@ -48,6 +48,21 @@ using namespace iplug;
   return self;
 }
 
+- (void)invalidateIWebView
+{
+#if defined(SK_MODE_DEBUG)
+  NSLog(@"[IPlugWebView][INVALIDATE] UIDelegate self=%p IWebView=%p", self, mIWebView);
+#endif
+  mIWebView = nullptr;
+}
+
+- (void)dealloc
+{
+#if defined(SK_MODE_DEBUG)
+  NSLog(@"[IPlugWebView][DEALLOC] UIDelegate self=%p IWebView=%p", self, mIWebView);
+#endif
+}
+
 - (void)webView:(WKWebView *)webView runOpenPanelWithParameters:(WKOpenPanelParameters *)parameters initiatedByFrame:(WKFrameInfo *)frame completionHandler:(void (^)(NSArray<NSURL *> *URLs))completionHandler
 {
 #ifdef OS_MAC

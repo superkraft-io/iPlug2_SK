@@ -43,6 +43,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (id)initWithIWebView:(iplug::IWebView*)webView;
 
+- (void)invalidateIWebView;
+
 - (void)webView:(WKWebView*)webView runOpenPanelWithParameters:(WKOpenPanelParameters*)parameters 
                                               initiatedByFrame:(WKFrameInfo*)frame 
                                              completionHandler:(void (^)(NSArray<NSURL*>* _Nullable URLs))completionHandler;

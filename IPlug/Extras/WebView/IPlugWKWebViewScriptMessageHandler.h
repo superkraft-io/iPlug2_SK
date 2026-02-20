@@ -50,6 +50,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (id)initWithIWebView:(iplug::IWebView*)webView;
 
+- (void)invalidateIWebView;
+
 - (void)userContentController:(WKUserContentController*)userContentController 
       didReceiveScriptMessage:(WKScriptMessage*)message;
 

@@ -53,11 +53,25 @@ using namespace SK;
 
 - (void)dealloc
 {
+#if defined(SK_MODE_DEBUG)
+  NSLog(@"[IPlugWebView][DEALLOC] ScriptHandler self=%p IWebView=%p", self, mIWebView);
+#endif
+  mIWebView = nullptr;
+}
+
+- (void)invalidateIWebView
+{
+#if defined(SK_MODE_DEBUG)
+  NSLog(@"[IPlugWebView][INVALIDATE] ScriptHandler self=%p IWebView=%p", self, mIWebView);
+#endif
   mIWebView = nullptr;
 }
 
 - (void) userContentController:(WKUserContentController*) userContentController didReceiveScriptMessage:(WKScriptMessage*) message
 {
+  if (!mIWebView)
+    return;
+
   SK_String _name = message.name;
   //SK_String _body = message.body;
     
@@ -109,6 +123,8 @@ using namespace SK;
 }
 
 - (void) webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask  API_AVAILABLE(macos(10.13)){
+    if (!mIWebView || !mIWebView->getSK() || !mIWebView->getSK()->skg)
+      return;
 
     SK_Communication_Config config{"sk.sb", SK_Communication_Packet_Type::sk_comm_pt_web, (__bridge void *)urlSchemeTask.request};
     SK_Communication_onRequest ocr = self->mIWebView->getSK()->skg->onCommunicationRequest;

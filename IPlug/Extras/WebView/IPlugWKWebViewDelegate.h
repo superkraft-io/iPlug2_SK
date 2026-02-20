@@ -45,6 +45,8 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (id)initWithIWebView:(iplug::IWebView*)webView;
 
+- (void)invalidateIWebView;
+
 - (void)dealloc;
 
 - (void)webView:(WKWebView*)webView decidePolicyForNavigationAction:(WKNavigationAction*)navigationAction 

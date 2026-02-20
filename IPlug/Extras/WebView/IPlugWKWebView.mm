@@ -116,4 +116,11 @@
   return false;
 }
 
+- (void)dealloc
+{
+#if defined(SK_MODE_DEBUG)
+  NSLog(@"[IPlugWebView][DEALLOC] WKWebView self=%p", self);
+#endif
+}
+
 @end

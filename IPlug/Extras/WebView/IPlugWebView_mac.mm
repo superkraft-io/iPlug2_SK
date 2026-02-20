@@ -89,11 +89,11 @@ public:
 private:
   IWebView* mIWebView;
   WDL_String mWebRoot;
-  WKWebViewConfiguration* _Nullable mWebConfig;
-  IPLUG_WKWEBVIEW* _Nullable mWKWebView;
-  IPLUG_WKSCRIPTMESSAGEHANDLER* _Nullable mScriptMessageHandler;
-  IPLUG_WKWEBVIEW_DELEGATE* _Nullable mNavigationDelegate;
-  IPLUG_WKWEBVIEW_UI_DELEGATE* _Nullable mUIDelegate;
+  __strong WKWebViewConfiguration* _Nullable mWebConfig;
+  __strong IPLUG_WKWEBVIEW* _Nullable mWKWebView;
+  __strong IPLUG_WKSCRIPTMESSAGEHANDLER* _Nullable mScriptMessageHandler;
+  __strong IPLUG_WKWEBVIEW_DELEGATE* _Nullable mNavigationDelegate;
+  __strong IPLUG_WKWEBVIEW_UI_DELEGATE* _Nullable mUIDelegate;
 };
 
 END_IPLUG_NAMESPACE
@@ -127,19 +127,10 @@ void* IWebViewImpl::OpenWebView(void* pParent, float x, float y, float w, float 
   WKUserContentController* controller = [[WKUserContentController alloc] init];
   webConfig.userContentController = controller;
 
-  [webConfig setValue:@YES forKey:@"allowUniversalAccessFromFileURLs"];
   auto* scriptMessageHandler = [[IPLUG_WKSCRIPTMESSAGEHANDLER alloc] initWithIWebView: mIWebView];
   [controller addScriptMessageHandler: scriptMessageHandler name:@"callback"];
   [controller addScriptMessageHandler: scriptMessageHandler name:@"SK_IPC_Handler"];
 
-  if (mIWebView->GetEnableDevTools())
-  {
-    [preferences setValue:@YES forKey:@"developerExtrasEnabled"];
-  }
-  
-  [preferences setValue:@YES forKey:@"DOMPasteAllowed"];
-  [preferences setValue:@YES forKey:@"javaScriptCanAccessClipboard"];
-  
   webConfig.preferences = preferences;
   if (@available(macOS 10.13, *))
   {
@@ -190,6 +181,15 @@ void* IWebViewImpl::OpenWebView(void* pParent, float x, float y, float w, float 
    */
   
   IPLUG_WKWEBVIEW* wkWebView = [[IPLUG_WKWEBVIEW alloc] initWithFrame: CGRectMake(x, y, w, h) configuration:webConfig];
+#if defined(SK_MODE_DEBUG)
+  NSLog(@"[IPlugWebView] OpenWebView create wk=%p main=%d", wkWebView, [NSThread isMainThread]);
+#endif
+  
+  if (mIWebView->GetEnableDevTools()) {
+      if (@available(macOS 13.3, *)) {
+          wkWebView.inspectable = YES;
+      }
+  }
   
   const auto isTransparent = !mIWebView->IsOpaque();
 
@@ -205,7 +205,8 @@ void* IWebViewImpl::OpenWebView(void* pParent, float x, float y, float w, float 
 #if defined OS_MAC
   if (isTransparent)
   {
-    [wkWebView setValue:@(NO) forKey:@"drawsBackground"];
+    [wkWebView setWantsLayer:YES];
+    wkWebView.layer.backgroundColor = [NSColor clearColor].CGColor;
   }
   
   [wkWebView setAllowsMagnification:NO];
@@ -242,12 +243,88 @@ void* IWebViewImpl::OpenWebView(void* pParent, float x, float y, float w, float 
 
 void IWebViewImpl::CloseWebView()
 {
-  [mWKWebView removeFromSuperview];
-  
+  IPLUG_WKWEBVIEW* _Nullable wkWebView = mWKWebView;
+  WKWebViewConfiguration* _Nullable webConfig = mWebConfig;
+  IPLUG_WKSCRIPTMESSAGEHANDLER* _Nullable scriptHandler = mScriptMessageHandler;
+  IPLUG_WKWEBVIEW_DELEGATE* _Nullable navigationDelegate = mNavigationDelegate;
+  IPLUG_WKWEBVIEW_UI_DELEGATE* _Nullable uiDelegate = mUIDelegate;
+
+  // CFRetain immediately after capture — before nilling members or any dispatch.
+  // The host may release the parent view hierarchy before teardownBlock runs,
+  // dropping the WKWebView retain count to 0. Hold our own ref from this point.
+  CFTypeRef drainView   = wkWebView          ? CFRetain((__bridge CFTypeRef)wkWebView)          : NULL;
+  CFTypeRef drainConfig = webConfig          ? CFRetain((__bridge CFTypeRef)webConfig)          : NULL;
+  CFTypeRef drainScript = scriptHandler      ? CFRetain((__bridge CFTypeRef)scriptHandler)      : NULL;
+  CFTypeRef drainNav    = navigationDelegate ? CFRetain((__bridge CFTypeRef)navigationDelegate) : NULL;
+  CFTypeRef drainUI     = uiDelegate         ? CFRetain((__bridge CFTypeRef)uiDelegate)         : NULL;
+
+#if defined(SK_MODE_DEBUG)
+  NSLog(@"[IPlugWebView] CloseWebView begin wk=%p main=%d", wkWebView, [NSThread isMainThread]);
+#endif
+
   mWebConfig = nil;
   mWKWebView = nil;
   mScriptMessageHandler = nil;
   mNavigationDelegate = nil;
+  mUIDelegate = nil;
+
+  if (wkWebView)
+  {
+    auto teardownBlock = ^{
+    #if defined(SK_MODE_DEBUG)
+      NSLog(@"[IPlugWebView] CloseWebView teardown wk=%p main=%d", wkWebView, [NSThread isMainThread]);
+    #endif
+    if (navigationDelegate) [navigationDelegate invalidateIWebView];
+    if (uiDelegate) [uiDelegate invalidateIWebView];
+    if (scriptHandler) [scriptHandler invalidateIWebView];
+
+      [wkWebView setNavigationDelegate:nil];
+      [wkWebView setUIDelegate:nil];
+      [wkWebView setHidden:YES];
+      [wkWebView setEnableInteraction:false];
+
+      // Detach from the window so the display link stops and WKWindowVisibility
+      // Observer deregisters cleanly (no new window = no resignKey crash).
+      [wkWebView removeFromSuperview];
+
+      if (webConfig && webConfig.userContentController)
+      {
+        [webConfig.userContentController removeScriptMessageHandlerForName:@"callback"];
+        [webConfig.userContentController removeScriptMessageHandlerForName:@"SK_IPC_Handler"];
+      }
+
+      // CFRetain was called at CloseWebView() entry. Release after 3 main-queue hops:
+      // each hop is one CFRunLoop pass, which drains any WTF::RunLoop::performWork()
+      // source0 callbacks that were already queued when teardown began.
+      dispatch_async(dispatch_get_main_queue(), ^{
+          dispatch_async(dispatch_get_main_queue(), ^{
+              dispatch_async(dispatch_get_main_queue(), ^{
+    #if defined(SK_MODE_DEBUG)
+                NSLog(@"[IPlugWebView] CloseWebView drain complete wk=%p", wkWebView);
+    #endif
+                if (drainView)   CFRelease(drainView);
+                if (drainConfig) CFRelease(drainConfig);
+                if (drainScript) CFRelease(drainScript);
+                if (drainNav)    CFRelease(drainNav);
+                if (drainUI)     CFRelease(drainUI);
+              });
+          });
+      });
+    };
+
+    if ([NSThread isMainThread])
+      teardownBlock();
+    else
+      dispatch_sync(dispatch_get_main_queue(), teardownBlock);
+  }
+  else
+  {
+    // wkWebView was nil — balance any retains taken for the other objects.
+    if (drainConfig) CFRelease(drainConfig);
+    if (drainScript) CFRelease(drainScript);
+    if (drainNav)    CFRelease(drainNav);
+    if (drainUI)     CFRelease(drainUI);
+  }
     
   destroySK();
 }
@@ -373,11 +450,12 @@ void IWebViewImpl::EvaluateJavaScript(const char* scriptStr, IWebView::completio
     return;
   }
 
-  IPLUG_WKWEBVIEW* _Nullable _webview = mWKWebView;
+  IPLUG_WKWEBVIEW* __strong webView = mWKWebView;
+  if (!webView) return;
 
-    
-  sk->skg->threadPool->queueOnMainThread([this, script = std::move(scriptCopy), func, _webview]() mutable {
-    evaluateScript_mainThread(_webview, script.c_str(), func);
+  std::string scriptAsync = std::move(scriptCopy);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    evaluateScript_mainThread(webView, scriptAsync.c_str(), func);
   });
 }
 
